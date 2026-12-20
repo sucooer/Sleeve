@@ -50,6 +50,7 @@
       </div>
       <p id="login-error" class="login-error" hidden></p>
       <button id="login-submit" type="submit">登&nbsp;录</button>
+      <button id="login-passkey" type="button" class="login-passkey">使用通行密钥登录</button>
       <p class="login-foot">本工作台受访问控制保护</p>
     </form>
   </div>
@@ -82,6 +83,7 @@
     </div>
 
     <div class="topbar-right">
+      <button id="btn-settings" type="button" class="btn-top" title="账户与通行密钥设置"><span class="btn-label">设置</span></button>
       <button id="btn-mb-seed-top" type="button" class="btn-top btn-accent" title="将已装配资料以 POST 表单直接预填至 MusicBrainz">
         <span class="btn-icon">⚡</span>
         <span class="btn-label">一键填报 MB</span>
@@ -589,5 +591,26 @@
 
   <!-- 页面脚本 -->
   <script src="/app.js?v=__VERSION__"></script>
+
+  <!-- 账户设置 -->
+  <div id="settings-overlay" class="settings-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+    <div class="settings-card">
+      <div class="settings-head"><h2 id="settings-title">账户设置</h2><button id="settings-close" type="button" class="settings-x" aria-label="关闭">×</button></div>
+      <form id="settings-form">
+        <div class="login-field"><label for="settings-username">用户名</label><input id="settings-username" type="text" autocomplete="username" required /></div>
+        <div class="login-field"><label for="settings-current">当前密码</label><input id="settings-current" type="password" autocomplete="current-password" required /></div>
+        <div class="login-field"><label for="settings-new">新密码（不改留空，至少 8 位）</label><input id="settings-new" type="password" autocomplete="new-password" /></div>
+        <p id="settings-error" class="login-error" hidden></p>
+        <button id="settings-save" type="submit" class="settings-primary">保存账户设置</button>
+      </form>
+      <div class="settings-section">
+        <h3>通行密钥</h3>
+        <div id="passkey-list" class="passkey-list">加载中…</div>
+        <div class="login-field"><label for="passkey-name">新通行密钥名称</label><input id="passkey-name" type="text" placeholder="例如：手机 / 电脑" /></div>
+        <button id="passkey-register" type="button" class="settings-primary">注册通行密钥</button>
+      </div>
+      <button id="settings-logout" type="button" class="settings-logout">退出登录</button>
+    </div>
+  </div>
 </body>
 </html>

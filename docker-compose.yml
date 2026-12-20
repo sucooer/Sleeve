@@ -14,6 +14,9 @@ services:
       SLEEVE_PORT: "8765"
       # 缓存落到卷上：容器重建后重复查询才不必重新冷启动（冷查询 20~35 秒）
       SLEEVE_CACHE_DIR: /data
+      SLEEVE_DATA_DIR: /data
+      SLEEVE_RP_ID: ${SLEEVE_RP_ID:-}
+      SLEEVE_ORIGIN: ${SLEEVE_ORIGIN:-}
       SLEEVE_AUTH: ${SLEEVE_AUTH:-}
       # 启动守卫要知道「宿主机上把端口发到哪个地址」：容器自己必须绑 0.0.0.0，
       # 光看它判断不出暴露面。这里把端口映射用的 SLEEVE_BIND 转给应用 ——

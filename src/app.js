@@ -12,6 +12,7 @@ let manualCatalogValue = "";
 // ---------------------------------------------------------------
 const AUTH_STORAGE_KEY = "sleeve_auth_v1";
 const AUTH_AT_KEY = "sleeve_auth_at_v1";
+const TOKEN_STORAGE_KEY = "sleeve_token_v1";
 // 后端没下发 TTL（旧版服务端）时使用的兜底有效期：12 小时，与后端默认一致
 const AUTH_TTL_FALLBACK = 12 * 60 * 60;
 
@@ -24,7 +25,11 @@ const setStoredAuth = (value) => {
 const clearStoredAuth = () => {
   try { localStorage.removeItem(AUTH_STORAGE_KEY); } catch { /* ignore */ }
 };
-const basicAuthHeader = () => (getStoredAuth() ? `Basic ${getStoredAuth()}` : "");
+const getStoredToken = () => { try { return localStorage.getItem(TOKEN_STORAGE_KEY) || ""; } catch { return ""; } };
+const setStoredToken = (value) => { try { localStorage.setItem(TOKEN_STORAGE_KEY, value); } catch { /* ignore */ } };
+const clearStoredToken = () => { try { localStorage.removeItem(TOKEN_STORAGE_KEY); } catch { /* ignore */ } };
+const basicAuthHeader = () => (getStoredToken() ? `Bearer ${getStoredToken()}` : (getStoredAuth() ? `Basic ${getStoredAuth()}` : ""));
+const hasStoredCredential = () => Boolean(getStoredToken() || getStoredAuth());
 
 // 认证有效期（秒）。initAuth 从 /api/health 的 auth_ttl 读取；0 = 永不过期。
 let authTtl = 0;
@@ -40,7 +45,7 @@ function checkAuthExpiry() {
 }
 
 const expireAuthNow = () => {
-  clearStoredAuth();
+  clearStoredAuth(); clearStoredToken();
   try { localStorage.removeItem(AUTH_AT_KEY); } catch { /* ignore */ }
   showLogin("登录已过期，请重新认证");
 };
@@ -53,7 +58,7 @@ async function apiFetch(path, options = {}) {
   if (auth) headers.set("Authorization", auth);
   const response = await fetch(path, { ...options, headers });
   if (response.status === 401) {
-    clearStoredAuth();
+    clearStoredAuth(); clearStoredToken();
     showLogin();
     throw new Error("需要登录");
   }
@@ -128,7 +133,7 @@ async function initAuth() {
   } catch (error) { /* 保持默认：视为需要认证 */ }
   if (!authEnabled) { hideLogin(); hideSplash(); return; }
   // 已有凭据但本地没时间戳（旧数据）：记为「刚登录」，从这一刻开始计时
-  if (getStoredAuth()) {
+  if (hasStoredCredential()) {
     let at = 0;
     try { at = Number(localStorage.getItem(AUTH_AT_KEY) || 0); } catch { /* ignore */ }
     if (!at) {
@@ -138,7 +143,7 @@ async function initAuth() {
   checkAuthExpiry();
   // 到点后即使没有业务请求，也要自动弹回登录层
   setInterval(checkAuthExpiry, 60000);
-  if (getStoredAuth()) {
+  if (hasStoredCredential()) {
     // 凭据有效：收掉加载动画进入页面
     hideLogin(); hideSplash();
   } else {
@@ -2015,6 +2020,165 @@ async function loadUsageBadge() {
 }
 
 // 启动认证检查、命令面板与工作流 Tab 监听
+
+// ---------------------------------------------------------------
+// 通行密钥（WebAuthn）与账户设置
+// ---------------------------------------------------------------
+const b64uToBuffer = (text) => {
+  const padded = String(text).replace(/-/g, "+").replace(/_/g, "/") + "===".slice((String(text).length + 3) % 4);
+  const binary = atob(padded);
+  return Uint8Array.from(binary, (c) => c.charCodeAt(0)).buffer;
+};
+const bufferToB64u = (buffer) => {
+  const bytes = new Uint8Array(buffer);
+  let binary = "";
+  bytes.forEach((b) => { binary += String.fromCharCode(b); });
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+};
+const credentialToJson = (cred) => ({
+  id: cred.id,
+  rawId: bufferToB64u(cred.rawId),
+  type: cred.type,
+  response: Object.fromEntries(Object.entries({
+    clientDataJSON: cred.response.clientDataJSON,
+    attestationObject: cred.response.attestationObject,
+    authenticatorData: cred.response.authenticatorData,
+    signature: cred.response.signature,
+    userHandle: cred.response.userHandle,
+  }).filter(([, v]) => v).map(([k, v]) => [k, bufferToB64u(v)])),
+});
+
+async function passkeyLogin() {
+  if (!window.PublicKeyCredential) { showLogin("此浏览器不支持通行密钥"); return; }
+  try {
+    const optRes = await fetch("/api/auth/passkey/login/options", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    const options = await optRes.json();
+    options.challenge = b64uToBuffer(options.challenge);
+    options.allowCredentials = (options.allowCredentials || []).map((c) => ({ ...c, id: b64uToBuffer(c.id) }));
+    const cred = await navigator.credentials.get({ publicKey: options });
+    const res = await fetch("/api/auth/passkey/login/verify", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ credential: credentialToJson(cred) }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.token) { showLogin(data.error || "通行密钥登录失败"); return; }
+    clearStoredAuth();
+    setStoredToken(data.token);
+    try { localStorage.setItem(AUTH_AT_KEY, String(Date.now())); } catch { /* ignore */ }
+    if (typeof data.auth_ttl === "number") authTtl = data.auth_ttl;
+    hideLogin();
+  } catch (error) {
+    const msg = error && error.name === "NotAllowedError"
+      ? "通行密钥登录被取消或超时，请重试或改用密码"
+      : "通行密钥失败：" + ((error && (error.name + " " + error.message)) || error);
+    showLogin(msg); showToast(msg, "error");
+  }
+}
+
+const settingsError = (message) => {
+  const el = $("#settings-error");
+  if (el) { el.textContent = message || ""; el.hidden = !message; }
+};
+
+async function loadSettings() {
+  settingsError("");
+  try {
+    const res = await apiFetch("/api/auth/settings");
+    const data = await res.json();
+    if ($("#settings-username")) $("#settings-username").value = data.username || "";
+    const list = $("#passkey-list");
+    if (list) {
+      list.innerHTML = (data.passkeys || []).length
+        ? data.passkeys.map((k) => `<div class="passkey-item"><span>${escapeHtml(k.name || "通行密钥")}</span><button type="button" data-passkey-delete="${escapeHtml(k.id)}">删除</button></div>`).join("")
+        : "尚未注册通行密钥";
+      list.querySelectorAll("[data-passkey-delete]").forEach((btn) => btn.addEventListener("click", async () => {
+        const current = $("#settings-current").value;
+        if (!current) { settingsError("删除通行密钥前请先填当前密码"); return; }
+        const r = await apiFetch("/api/auth/passkey/delete", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: btn.dataset.passkeyDelete, current_password: current }) });
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) settingsError(d.error || "删除失败"); else loadSettings();
+      }));
+    }
+  } catch { settingsError("设置加载失败"); }
+}
+
+function setupSettings() {
+  const overlay = $("#settings-overlay");
+  if (!overlay) return;
+  $("#btn-settings")?.addEventListener("click", () => { overlay.classList.remove("hidden"); loadSettings(); });
+  $("#settings-close")?.addEventListener("click", () => overlay.classList.add("hidden"));
+  overlay.addEventListener("click", (e) => { if (e.target === overlay) overlay.classList.add("hidden"); });
+  $("#settings-form")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const username = $("#settings-username").value.trim();
+    const current = $("#settings-current").value;
+    const next = $("#settings-new").value;
+    try {
+      const res = await apiFetch("/api/auth/settings", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username, current_password: current, new_password: next }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { settingsError(data.error || "保存失败"); return; }
+      // 同步本地 Basic 凭据，后续请求不掉登录
+      setStoredAuth(btoa(unescape(encodeURIComponent(`${username}:${next || current}`))));
+      clearStoredToken();
+      try { localStorage.setItem(AUTH_AT_KEY, String(Date.now())); } catch { /* ignore */ }
+      $("#settings-current").value = ""; $("#settings-new").value = "";
+      settingsError("已保存");
+      loadSettings();
+    } catch { settingsError("保存失败，请重试"); }
+  });
+  $("#passkey-register")?.addEventListener("click", async () => {
+    if (!window.PublicKeyCredential) { settingsError("此浏览器不支持通行密钥"); return; }
+    try {
+      settingsError("正在准备通行密钥注册…");
+      const fetchOptions = async () => {
+        const optRes = await apiFetch("/api/auth/passkey/register/options", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+        const options = await optRes.json();
+        options.challenge = b64uToBuffer(options.challenge);
+        options.user.id = b64uToBuffer(options.user.id);
+        options.excludeCredentials = (options.excludeCredentials || []).map((c) => ({ ...c, id: b64uToBuffer(c.id) }));
+        return options;
+      };
+      let cred;
+      try {
+        cred = await navigator.credentials.create({ publicKey: await fetchOptions() });
+      } catch (firstError) {
+        // Bitwarden 等第三方通行密钥提供方对 hints/extensions 偶有不兼容并抛泛型 Error，
+        // 降级为最小参数集（新 challenge）自动重试一次。
+        if (!firstError || firstError.name === "NotAllowedError" || firstError.name === "InvalidStateError") throw firstError;
+        settingsError("首次注册被拒绝，正在用兼容参数重试…");
+        const minimal = await fetchOptions();
+        delete minimal.hints; delete minimal.extensions;
+        minimal.authenticatorSelection = { residentKey: "preferred", requireResidentKey: false, userVerification: "preferred" };
+        cred = await navigator.credentials.create({ publicKey: minimal });
+      }
+      const res = await apiFetch("/api/auth/passkey/register/verify", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: $("#passkey-name").value.trim(), credential: credentialToJson(cred) }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) settingsError(data.error || "注册失败");
+      else { $("#passkey-name").value = ""; settingsError("通行密钥已注册"); loadSettings(); }
+    } catch (error) {
+      const msg = error && error.name === "NotAllowedError"
+        ? "通行密钥注册被取消或超时，请重试"
+        : "通行密钥失败：" + ((error && (error.name + " " + error.message)) || error);
+      settingsError(msg); showToast(msg, "error");
+    }
+  });
+  $("#settings-logout")?.addEventListener("click", async () => {
+    try { await apiFetch("/api/auth/logout", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }); } catch { /* ignore */ }
+    clearStoredAuth(); clearStoredToken();
+    overlay.classList.add("hidden");
+    showLogin();
+  });
+  $("#login-passkey")?.addEventListener("click", passkeyLogin);
+}
+if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", setupSettings);
+else setupSettings();
+
 initAuth().finally(loadUsageBadge);
 initCmdPalette();
 initStageTabs();

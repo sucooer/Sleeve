@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import hmac
+import hashlib
 import json
 import os
 import sys
@@ -22,6 +23,28 @@ ROOT = SRC_DIR.parent / "public"
 # 门面：已移至 config.py。
 # 列出该模块的**全部**公开顶层名字 —— 门面的承诺就是 app.X 与拆分前一致，
 # 测试和调用方不该被迫改 import。（下划线开头的是模块私有，不在此列。）
+import auth as auth_store  # noqa: E402
+from auth import (  # noqa: E402,F401
+    DATA_DIR,
+    AUTH_FILE,
+    RP_ID_ENV,
+    ORIGIN_ENV,
+    auth_enabled,
+    current_username,
+    verify_credentials,
+    verify_basic_header,
+    create_session,
+    verify_bearer,
+    revoke_session,
+    update_credentials,
+    settings_payload,
+    rp_id_for_host,
+    registration_options,
+    login_options,
+    register_passkey,
+    verify_passkey_login,
+    delete_passkey,
+)
 from config import (  # noqa: E402,F401
     ALLOW_OPEN_NO_AUTH,
     AUTH_HEADER,
@@ -206,7 +229,7 @@ from net import (  # noqa: E402,F401
 if AUTH_RAW and ":" not in AUTH_RAW:
     # 宁可起不来，也不要静默地以「无鉴权」状态对外服务 —— 那正是最危险的失败方式
     raise SystemExit("SLEEVE_AUTH 格式应为 user:password，当前值里没有冒号，拒绝启动。")
-if not AUTH_HEADER and not ALLOW_OPEN_NO_AUTH and not bind_is_loopback(EXPOSED_BIND):
+if not AUTH_HEADER and not auth_store.auth_enabled() and not ALLOW_OPEN_NO_AUTH and not bind_is_loopback(EXPOSED_BIND):
     raise SystemExit(
         f"监听地址 {EXPOSED_BIND} 对外且未设置 SLEEVE_AUTH，拒绝启动。\n"
         "  · 要对外开放：设 SLEEVE_AUTH=user:password（并套一层 HTTPS 反向代理）；\n"
@@ -530,10 +553,10 @@ class Handler(BaseHTTPRequestHandler):
             return True
         # /api/login 不能在这里一起 return True：它只需要跳过下面的 Authorization
         # 校验（凭据由 handle_login 自己核对），限流必须继续走。
-        if AUTH_HEADER and path.startswith("/api/") and path != "/api/login":
-            supplied = self.headers.get("Authorization", "").encode("utf-8")
-            # 常量时间比较，避免按字符逐位泄漏口令信息（成本为零，没有理由不用）
-            if not hmac.compare_digest(supplied, AUTH_HEADER.encode("utf-8")):
+        public_paths = {"/api/login", "/api/auth/passkey/login/options", "/api/auth/passkey/login/verify"}
+        if auth_store.auth_enabled() and path.startswith("/api/") and path not in public_paths:
+            supplied = self.headers.get("Authorization", "")
+            if not (auth_store.verify_basic_header(supplied) or auth_store.verify_bearer(supplied)):
                 self.send_json(
                     {"error": "unauthorized", "message": "未认证或凭据无效"},
                     401,
@@ -551,26 +574,48 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def handle_login(self, body: dict[str, Any]) -> None:
-        """自定义登录页的凭据校验（POST /api/login）。成功 200；失败 401。
-
-        优先读 Authorization: Basic 头（前端登录页按此方式提交），其次读
-        JSON body 的 username/password，两种提交方式都支持。未启用认证时
-        返回 auth:false，前端据此直接隐藏登录层。
-        """
-        if not AUTH_HEADER:
+        if not auth_store.auth_enabled():
             self.send_json({"ok": True, "auth": False, "message": "未启用认证"})
             return
-        supplied = self.headers.get("Authorization", "").encode("utf-8")
-        if hmac.compare_digest(supplied, AUTH_HEADER.encode("utf-8")):
-            self.send_json({"ok": True, "auth": True, "auth_ttl": AUTH_TTL})
-            return
+        supplied = self.headers.get("Authorization", "")
         username = first(str(body.get("username", ""))).strip()
-        password = str(body.get("password", ""))
-        candidate = "Basic " + base64.b64encode(f"{username}:{password}".encode()).decode("ascii")
-        if hmac.compare_digest(candidate.encode("utf-8"), AUTH_HEADER.encode("utf-8")):
-            self.send_json({"ok": True, "auth": True, "auth_ttl": AUTH_TTL})
+        password = first(str(body.get("password", "")))
+        if auth_store.verify_basic_header(supplied) or auth_store.verify_credentials(username, password):
+            self.send_json({"ok": True, "auth": True, "auth_ttl": AUTH_TTL, "username": auth_store.current_username()})
         else:
             self.send_json({"error": "用户名或密码错误"}, 401)
+
+    def handle_auth_post(self, path: str, body: dict[str, Any]) -> bool:
+        host = self.headers.get("Host", "")
+        if path == "/api/auth/passkey/login/options":
+            self.send_json(auth_store.login_options(host)); return True
+        if path == "/api/auth/passkey/login/verify":
+            ok, error = auth_store.verify_passkey_login(host, body.get("credential") or {})
+            if not ok:
+                self.send_json({"error": error}, 401)
+            else:
+                self.send_json({"ok": True, "auth": True, "auth_ttl": AUTH_TTL, "username": auth_store.current_username(), "token": auth_store.create_session()})
+            return True
+        if path == "/api/auth/settings":
+            ok, error = auth_store.update_credentials(
+                str(body.get("username") or ""), str(body.get("current_password") or ""),
+                str(body.get("new_password") or ""), self.headers.get("Authorization", ""))
+            self.send_json({"ok": ok, **({"username": auth_store.current_username()} if ok else {"error": error})}, 200 if ok else 400)
+            return True
+        if path == "/api/auth/passkey/register/options":
+            self.send_json(auth_store.registration_options(host)); return True
+        if path == "/api/auth/passkey/register/verify":
+            ok, error = auth_store.register_passkey(host, str(body.get("name") or ""), body.get("credential") or {})
+            self.send_json({"ok": ok, **({} if ok else {"error": error})}, 200 if ok else 400)
+            return True
+        if path == "/api/auth/passkey/delete":
+            ok, error = auth_store.delete_passkey(str(body.get("id") or ""), str(body.get("current_password") or ""))
+            self.send_json({"ok": ok, **({} if ok else {"error": error})}, 200 if ok else 400)
+            return True
+        if path == "/api/auth/logout":
+            auth_store.revoke_session(self.headers.get("Authorization", ""))
+            self.send_json({"ok": True}); return True
+        return False
 
     def send_file(self, path: Path, content_type: str) -> None:
         data = path.read_bytes()
@@ -579,7 +624,12 @@ class Handler(BaseHTTPRequestHandler):
             # 页面没有占位符时 replace 是无操作，不会出错。
             # 进 HTML 前先过 html.escape：版本号来源虽是 CI 校验过的 SemVer 标签，
             # 但本地环境变量可任意设置，转义是零成本的防线（代码审查任务 1 的前瞻建议）
-            data = data.replace(b"__VERSION__", escape(VERSION).encode("utf-8"))
+            asset_hash = hashlib.sha256()
+            for asset in ("app.js", "styles.css"):
+                asset_path = Path(__file__).with_name(asset)
+                if asset_path.exists():
+                    asset_hash.update(asset_path.read_bytes())
+            data = data.replace(b"__VERSION__", escape(f"{VERSION}-{asset_hash.hexdigest()[:8]}").encode("utf-8"))
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
@@ -591,9 +641,12 @@ class Handler(BaseHTTPRequestHandler):
         if not self.require_access():
             return
         if urlparse(self.path).path == "/api/health":
-            self.send_json({"ok": True, "service": "Sleeve", "version": VERSION, "auth": bool(AUTH_HEADER), "auth_ttl": AUTH_TTL})
+            self.send_json({"ok": True, "service": "Sleeve", "version": VERSION, "auth": auth_store.auth_enabled(), "auth_ttl": AUTH_TTL})
             return
         route = urlparse(self.path).path
+        if route == "/api/auth/settings":
+            self.send_json(auth_store.settings_payload())
+            return
 
         # ISRC 补查数据源用量（Sonovault 配置状态 / Soundcharts 配额实时查询）。
         # 跟随 /api/* 鉴权与限流（不豁免），避免暴露「配了哪些上游」给未认证访客。
@@ -643,6 +696,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/login":
             self.handle_login(body)
+            return
+        if path.startswith("/api/auth/") and self.handle_auth_post(path, body):
             return
         if path == "/api/search":
             album_name = first(body.get("album_name")).strip()

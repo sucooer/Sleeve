@@ -2721,3 +2721,18 @@ body.companion-mode .cockpit-center {
     padding-top: 10px;
   }
 }
+
+.login-passkey { width: 100%; margin-top: 10px; padding: 11px; border-radius: 10px; border: 1px solid rgba(255,255,255,.22); background: transparent; color: inherit; cursor: pointer; font-size: 15px; }
+.login-passkey:hover { border-color: rgba(255,255,255,.45); }
+.settings-overlay { position: fixed; inset: 0; z-index: 90; display: flex; align-items: center; justify-content: center; background: rgba(4,6,12,.72); padding: 16px; }
+.settings-card { width: min(440px, 100%); max-height: 92vh; overflow: auto; background: #171b26; color: #eef1f8; border: 1px solid rgba(255,255,255,.14); border-radius: 16px; padding: 22px; }
+.settings-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
+.settings-head h2 { margin: 0; font-size: 20px; }
+.settings-x { background: none; border: none; color: inherit; font-size: 26px; cursor: pointer; line-height: 1; }
+.settings-primary { width: 100%; padding: 11px; border: none; border-radius: 10px; background: #5865F2; color: #fff; cursor: pointer; font-size: 15px; margin-top: 6px; }
+.settings-section { margin-top: 22px; border-top: 1px solid rgba(255,255,255,.12); padding-top: 16px; }
+.settings-section h3 { margin: 0 0 10px; font-size: 16px; }
+.passkey-list { display: grid; gap: 8px; margin-bottom: 12px; color: #b9c1d4; }
+.passkey-item { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.passkey-item button { background: none; border: 1px solid rgba(255,255,255,.25); color: inherit; border-radius: 8px; padding: 5px 10px; cursor: pointer; }
+.settings-logout { width: 100%; margin-top: 18px; padding: 10px; border-radius: 10px; border: 1px solid rgba(255,120,120,.5); background: transparent; color: #ff9a9a; cursor: pointer; }
