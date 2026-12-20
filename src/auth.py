@@ -269,13 +269,17 @@ def _cbor_decode(data: bytes, pos: int = 0) -> tuple[Any, int]:
     if minor < 24:
         value = minor
     elif minor == 24:
-        value = data[pos]; pos += 1
+        value = data[pos]
+        pos += 1
     elif minor == 25:
-        value = struct.unpack(">H", data[pos:pos + 2])[0]; pos += 2
+        value = struct.unpack(">H", data[pos:pos + 2])[0]
+        pos += 2
     elif minor == 26:
-        value = struct.unpack(">I", data[pos:pos + 4])[0]; pos += 4
+        value = struct.unpack(">I", data[pos:pos + 4])[0]
+        pos += 4
     elif minor == 27:
-        value = struct.unpack(">Q", data[pos:pos + 8])[0]; pos += 8
+        value = struct.unpack(">Q", data[pos:pos + 8])[0]
+        pos += 8
     else:
         raise ValueError("cbor indefinite/float unsupported")
     if major == 0:
@@ -316,9 +320,12 @@ def _parse_auth_data(data: bytes) -> dict[str, Any]:
     if result["flags"] & 0x40:  # attested credential data
         if len(data) < pos + 18:
             raise ValueError("attested data truncated")
-        result["aaguid"] = data[pos:pos + 16]; pos += 16
-        cred_len = struct.unpack(">H", data[pos:pos + 2])[0]; pos += 2
-        result["credential_id"] = data[pos:pos + cred_len]; pos += cred_len
+        result["aaguid"] = data[pos:pos + 16]
+        pos += 16
+        cred_len = struct.unpack(">H", data[pos:pos + 2])[0]
+        pos += 2
+        result["credential_id"] = data[pos:pos + cred_len]
+        pos += cred_len
         cose_key, pos = _cbor_decode(data, pos)
         result["cose_key"] = cose_key
     return result
@@ -364,7 +371,8 @@ def _ec_add(p1, p2):
         return p2
     if p2 is None:
         return p1
-    x1, y1 = p1; x2, y2 = p2
+    x1, y1 = p1
+    x2, y2 = p2
     if x1 == x2 and (y1 + y2) % _P == 0:
         return None
     if p1 == p2:

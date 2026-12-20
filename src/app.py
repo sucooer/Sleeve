@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import base64
-import hmac
 import hashlib
 import json
 import os
@@ -588,7 +586,8 @@ class Handler(BaseHTTPRequestHandler):
     def handle_auth_post(self, path: str, body: dict[str, Any]) -> bool:
         host = self.headers.get("Host", "")
         if path == "/api/auth/passkey/login/options":
-            self.send_json(auth_store.login_options(host)); return True
+            self.send_json(auth_store.login_options(host))
+            return True
         if path == "/api/auth/passkey/login/verify":
             ok, error = auth_store.verify_passkey_login(host, body.get("credential") or {})
             if not ok:
@@ -603,7 +602,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"ok": ok, **({"username": auth_store.current_username()} if ok else {"error": error})}, 200 if ok else 400)
             return True
         if path == "/api/auth/passkey/register/options":
-            self.send_json(auth_store.registration_options(host)); return True
+            self.send_json(auth_store.registration_options(host))
+            return True
         if path == "/api/auth/passkey/register/verify":
             ok, error = auth_store.register_passkey(host, str(body.get("name") or ""), body.get("credential") or {})
             self.send_json({"ok": ok, **({} if ok else {"error": error})}, 200 if ok else 400)
@@ -614,7 +614,8 @@ class Handler(BaseHTTPRequestHandler):
             return True
         if path == "/api/auth/logout":
             auth_store.revoke_session(self.headers.get("Authorization", ""))
-            self.send_json({"ok": True}); return True
+            self.send_json({"ok": True})
+            return True
         return False
 
     def send_file(self, path: Path, content_type: str) -> None:
