@@ -42,6 +42,8 @@ URL_SITE_RULES: list[tuple[str, str, str]] = [
     (r"migu\.cn", "Migu Music", "streaming"),
     (r"bilibili\.com", "bilibili", "streaming"),
     (r"discogs\.com", "Discogs", "other databases"),
+    # Harmony：MB 建库查询服务，TIDAL/Qobuz 自动发现按条码走它（两站直连均被机器人拦截）
+    (r"harmony\.pulsewidth\.org\.uk", "Harmony", "other databases"),
     (r"vgmdb\.net", "VGMdb", "other databases"),
     (r"genius\.com", "Genius", "lyrics"),
     (r"utaten\.com", "UtaTen", "lyrics"),

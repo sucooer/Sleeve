@@ -25,11 +25,12 @@ from __future__ import annotations
 import re
 import time
 from collections import Counter
+from html import unescape as html_unescape
 from typing import Any
 from urllib.parse import quote, urljoin, urlparse
 
 # 上游模块（拆分前这些是 app.py 里的同级定义）
-from net import CACHE_STATS, FetchError, cache_hit_note, fetch_json, merge_cache_stats, run_parallel
+from net import CACHE_STATS, FetchError, cache_hit_note, fetch_json, fetch_text, merge_cache_stats, run_parallel
 from deezer import (
     DEEZER_BASE,
     barcode_is_plausible,
@@ -113,6 +114,53 @@ def detect_song_url(url: str) -> dict[str, str]:
 
 
 
+def parse_mora_search_results(page: str) -> list[dict[str, str]]:
+    """解析 mora 专辑搜索页：每条结果一个 article.search_album 块。
+
+    块内有 package 链接、search_album_packageTitle 标题、search_albumArtist 艺人。
+    同一张常同时出现普通版与 _HD（ハイレゾ）版两个 package，去重只按 URL，
+    选哪个由调用方按标题/艺人匹配后决定（优先 FLAC 版）。format 取块内格式标注
+    （FLAC ハイレゾ / FLAC ロスレス / ミュージック=AAC）。
+    """
+    results: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for block in re.findall(r'<article class="search_album".*?</article>', page or "", re.S):
+        href = re.search(r'href="(https://mora\.jp/package/[^"]+)"', block)
+        if not href:
+            continue
+        url = html_unescape(href.group(1)).strip()
+        if url in seen:
+            continue
+        seen.add(url)
+        title_match = re.search(r'search_album_packageTitle">(.*?)</span>', block, re.S)
+        artist_match = re.search(r'search_albumArtist">(.*?)</div>', block, re.S)
+
+        def _text(match: re.Match[str] | None) -> str:
+            if not match:
+                return ""
+            return clean_value(html_unescape(re.sub(r"<[^>]+>", " ", match.group(1))))
+        block_text = clean_value(html_unescape(re.sub(r"<[^>]+>", " ", block)))
+        format_match = re.search(r"FLAC\s*(?:ハイレゾ|ロスレス)?|ミュージック|AAC", block_text)
+        results.append({"url": url, "title": _text(title_match), "artist": _text(artist_match),
+                        "format": re.sub(r"\s+", " ", format_match.group(0)).strip() if format_match else ""})
+    return results
+
+
+def parse_harmony_release_links(page: str) -> dict[str, list[str]]:
+    """从 Harmony 发行查询页提取 TIDAL / Qobuz 专辑链接（去重保序）。"""
+    links: dict[str, list[str]] = {"tidal": [], "qobuz": []}
+    patterns = {
+        "tidal": r"https://tidal\.com/album/\d+",
+        "qobuz": r"https://(?:www|play)\.qobuz\.com/(?:[a-z]{2}-[a-z]{2}/)?album/[^\"'<>\s]+",
+    }
+    for site, pattern in patterns.items():
+        for url in re.findall(pattern, page or ""):
+            url = html_unescape(url).rstrip("/")
+            if url not in links[site]:
+                links[site].append(url)
+    return links
+
+
 def discover_platform_links(
     artist: str,
     title: str,
@@ -162,6 +210,92 @@ def discover_platform_links(
         )
         if row:
             found.append({"url": first(row.get("link")), "source": "自动发现：Deezer 标题检索（需核对）"})
+    # mora 没有公开 API，只能抓站内专辑搜索页。之前这里只给了手动搜索链接，
+    # 导致日区发行明明在 mora 上架、报告里却没有 mora 链接。按标题搜、
+    # 再用艺人 + 标题双重匹配筛，避免拿到同名错项；条码在 mora 搜不到
+    # （mora 用自己的 JAN/品番，与 Apple UPC 不是同一个号），不要拿条码搜。
+    if term and artist.strip() and title.strip() and "mora" not in skip:
+        artist_key = title_match_key(artist)
+        queries = list(dict.fromkeys([search_query_text(title), term]))
+        for query in queries:
+            if not query:
+                continue
+            try:
+                page = fetch_text(f"https://mora.jp/search/album?keyWord={quote(query)}")
+            except FetchError as exc:
+                if warnings is not None:
+                    warnings.append({"source": "External links", "warning": f"mora 标题检索失败，未能自动发现 mora 链接：{exc}"})
+                break
+            candidates = [
+                item for item in parse_mora_search_results(page)
+                if title_is_related(item.get("title"), title)
+                and artist_key
+                and (artist_key in title_match_key(item.get("artist")) or title_match_key(item.get("artist")) in artist_key)
+            ]
+            if not candidates:
+                continue
+            # 精确标题优先；多格式并存时优先 FLAC（ハイレゾ > ロスレス），
+            # 不要选 AAC/ミュージック版——MB 建库要的是无损版链接
+            def _format_rank(item: dict[str, str]) -> int:
+                fmt = item.get("format", "")
+                if "ハイレゾ" in fmt:
+                    return 0
+                if "FLAC" in fmt:
+                    return 1
+                if item["url"].rstrip("/").endswith("_HD"):
+                    return 2
+                return 3
+            candidates.sort(key=lambda item: (
+                title_match_key(item.get("title")) != title_match_key(title),
+                _format_rank(item),
+            ))
+            chosen = candidates[0]
+            fmt_label = chosen.get("format") or ("FLAC ハイレゾ" if chosen["url"].rstrip("/").endswith("_HD") else "")
+            found.append({"url": chosen["url"],
+                          "source": f"自动发现：mora 标题检索（{fmt_label}，需核对）" if fmt_label else "自动发现：mora 标题检索（需核对）"})
+            break
+    # TIDAL / Qobuz 直连搜索页与公开 API 都被机器人拦截（实测 tidal.com/search、
+    # qobuz.com/search 均 403，api.tidal.com 需登录、Qobuz api.json Akamai 403），
+    # 改走 Harmony（为 MB 建库做的公开查询服务）按条码 GTIN 检索两站；
+    # 无条码时兜底抓两站搜索页按标题 slug 匹配（被拦则落 warning）。
+    wanted = [site for site in ("tidal", "qobuz") if site not in skip]
+    if wanted and upc:
+        params = "&".join(f"{site}=" for site in wanted)
+        try:
+            page = fetch_text(f"https://harmony.pulsewidth.org.uk/release?gtin={quote(upc)}&{params}&region=JP,US,GB,DE")
+        except FetchError as exc:
+            page = ""
+            if warnings is not None:
+                warnings.append({"source": "External links", "warning": f"Harmony 按条码 {upc} 检索 TIDAL/Qobuz 链接失败：{exc}"})
+        if page:
+            page_title = re.search(r"<title>(.*?)</title>", page, re.S)
+            page_title_key = title_match_key(html_unescape(page_title.group(1))) if page_title else ""
+            if title.strip() and title_match_key(title) not in page_title_key:
+                if warnings is not None:
+                    warnings.append({"source": "External links", "warning": f"Harmony 按条码 {upc} 查到的发行与标题不符，未采用其 TIDAL/Qobuz 链接"})
+            else:
+                links = parse_harmony_release_links(page)
+                for site in wanted:
+                    if links[site]:
+                        found.append({"url": links[site][0],
+                                      "source": f"自动发现：Harmony 按条码 {upc} 检索 {site.upper() if site == 'tidal' else 'Qobuz'}（需核对）"})
+    elif wanted and term and artist.strip() and title.strip():
+        search_pages = {
+            "tidal": f"https://tidal.com/search/albums?q={quote(term)}",
+            "qobuz": f"https://www.qobuz.com/us-en/search?q={quote(term)}",
+        }
+        title_slug = re.sub(r"[^a-z0-9]+", "-", title.casefold()).strip("-")
+        for site in wanted:
+            try:
+                page = fetch_text(search_pages[site])
+            except FetchError as exc:
+                if warnings is not None:
+                    warnings.append({"source": "External links", "warning": f"{site.upper() if site == 'tidal' else 'Qobuz'} 标题检索失败，未能自动发现链接：{exc}"})
+                continue
+            for url in parse_harmony_release_links(page)[site]:
+                if title_slug and title_slug in url.casefold():
+                    found.append({"url": url, "source": f"自动发现：{site.upper() if site == 'tidal' else 'Qobuz'} 标题检索（需核对）"})
+                    break
     return found
 
 
@@ -1702,8 +1836,12 @@ def build_report(album_name: str, input_url: str = "", input_urls: Any = None, m
         {"name": "Google 搜 OTOTOY", "url": f"https://www.google.com/search?q={quote(f'site:ototoy.jp {lookup_query}')}"},
         {"name": "Google 搜 mora", "url": f"https://www.google.com/search?q={quote(f'site:mora.jp {lookup_query}')}"},
     ] if lookup_query else []
-    known_sites = {site for site, condition in (("Apple Music", bool(apple_id or first(apple_data.get("url")) or first(apple_data.get("collection_id")))), ("Spotify", bool(spotify_data)), ("Deezer", bool(deezer_data))) if condition}
+    known_sites = {site for site, condition in (("Apple Music", bool(apple_id or first(apple_data.get("url")) or first(apple_data.get("collection_id")))), ("Spotify", bool(spotify_data)), ("Deezer", bool(deezer_data)), ("mora", any("mora.jp" in url for url in source_urls)), ("TIDAL", any("tidal.com" in url for url in source_urls)), ("Qobuz", any("qobuz.com" in url for url in source_urls))) if condition}
     discovered_links = discover_platform_links(artist, title, barcode, known_sites, source_warnings)
+    for item in discovered_links:
+        discovered_site = site_info(item.get("url", ""))[0]
+        if discovered_site in {"mora", "TIDAL", "Qobuz"} and normalize_mb_url(item["url"]) not in {normalize_mb_url(src.get("url", "")) for src in sources}:
+            sources.append({"name": discovered_site, "status": "ok", "url": item["url"], "summary": {"title": title, "artist": artist, "source": urlparse(item["url"]).netloc}})
     external_links = build_external_links(source_urls, mb_data, spotify_data, deezer_data, discovered_links)
     auto_sites = sorted({item["site"] for item in external_links if first(item.get("source")).startswith("自动发现")})
     if auto_sites:

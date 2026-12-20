@@ -372,6 +372,8 @@ from report import (  # noqa: E402,F401
     lyrics_candidates_for_tracks,
     lyrics_search_candidates,
     merge_tracks,
+    parse_harmony_release_links,
+    parse_mora_search_results,
     platform_search_links,
     platform_search_notes,
     search_candidates,

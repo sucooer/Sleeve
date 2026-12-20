@@ -1844,3 +1844,92 @@ for (const [got, want] of cases) {
     # 种子字段名也要用规范形态 events.0.*
     assert 'addField("events.0.country", mbCountryCode(r.country))' in js
     assert 'addField("events.0.date.year"' in js
+
+
+# ------------------------------------------------------------------ mora 自动发现
+
+MORA_SEARCH_HTML = """
+<article class="search_album" id="search_album_item1">
+ <a class="search_albumCover" href="https://mora.jp/package/43000011/4580789791710/"><img alt="CUTIE LAND"></a>
+ <div class="search_albumData"><a href="https://mora.jp/package/43000011/4580789791710/" class="linkArea">
+ <div class="search_albumTitle"><span class="search_album_packageTitle">CUTIE LAND</span></div>
+ <div class="search_albumArtist">CUTIE STREET</div><div>ミュージック 1,572円</div></a></div>
+</article>
+<article class="search_album" id="search_album_item2">
+ <a class="search_albumCover" href="https://mora.jp/package/43000011/4580789791710_HD/"><img alt="CUTIE LAND"></a>
+ <div class="search_albumData"><a href="https://mora.jp/package/43000011/4580789791710_HD/" class="linkArea">
+ <div class="search_albumTitle"><span class="search_album_packageTitle">CUTIE LAND</span></div>
+ <div class="search_albumArtist">CUTIE STREET</div><div>|FLAC ハイレゾ 2,970円</div></a></div>
+</article>
+<article class="search_album" id="search_album_item3">
+ <a class="search_albumCover" href="https://mora.jp/package/1/OTHER/"><img alt="CUTIE LAND"></a>
+ <div class="search_albumData"><a href="https://mora.jp/package/1/OTHER/" class="linkArea">
+ <div class="search_albumTitle"><span class="search_album_packageTitle">CUTIE LAND</span></div>
+ <div class="search_albumArtist">別人</div></a></div>
+</article>
+"""
+
+
+def test_parse_mora_search_results():
+    rows = app.parse_mora_search_results(MORA_SEARCH_HTML)
+    assert [row["url"] for row in rows] == [
+        "https://mora.jp/package/43000011/4580789791710/",
+        "https://mora.jp/package/43000011/4580789791710_HD/",
+        "https://mora.jp/package/1/OTHER/",
+    ]
+    assert rows[0]["title"] == "CUTIE LAND"
+    assert rows[0]["artist"] == "CUTIE STREET"
+
+
+def test_discover_platform_links_finds_mora_by_title(monkeypatch):
+    """日区 Apple 链接查询时应自动发现 mora 链接（FLAC ハイレゾ优先于 AAC/ミュージック版）。"""
+    patch_seam(monkeypatch, "fetch_json", lambda url, *a, **k: {"data": []})
+    seen = []
+    patch_seam(monkeypatch, "fetch_text", lambda url, *a, **k: seen.append(url) or MORA_SEARCH_HTML)
+    found = app.discover_platform_links("CUTIE STREET", "CUTIE LAND", "885288824650", {"Apple Music"}, [])
+    mora = [item for item in found if "mora.jp" in item["url"]]
+    assert mora and mora[0]["url"] == "https://mora.jp/package/43000011/4580789791710_HD/"
+    assert "FLAC" in mora[0]["source"]
+    assert seen and "mora.jp/search/album" in seen[0]
+    # 条码不是 mora 的品番，不拿条码搜
+    assert "885288824650" not in seen[0]
+
+
+def test_discover_platform_links_skips_mora_when_known(monkeypatch):
+    patch_seam(monkeypatch, "fetch_json", lambda url, *a, **k: {"data": []})
+    patch_seam(monkeypatch, "fetch_text", lambda url, *a, **k: (_ for _ in ()).throw(AssertionError("不应抓 mora")))
+    found = app.discover_platform_links("CUTIE STREET", "CUTIE LAND", "", {"mora", "TIDAL", "Qobuz"}, [])
+    assert not [item for item in found if "mora.jp" in item["url"]]
+
+
+HARMONY_HTML = """
+<html><head><title>CUTIE LAND – Harmony</title></head><body>
+<a href="https://tidal.com/artist/49820417">CUTIE STREET</a>
+<a href="https://tidal.com/album/573151998">CUTIE LAND</a>
+<a href="https://www.qobuz.com/us-en/album/cutie-land-cutie-street/abc123">Qobuz</a>
+</body></html>
+"""
+
+
+def test_parse_harmony_release_links():
+    links = app.parse_harmony_release_links(HARMONY_HTML)
+    assert links["tidal"] == ["https://tidal.com/album/573151998"]
+    assert links["qobuz"] == ["https://www.qobuz.com/us-en/album/cutie-land-cutie-street/abc123"]
+
+
+def test_discover_platform_links_finds_tidal_qobuz_by_barcode(monkeypatch):
+    patch_seam(monkeypatch, "fetch_json", lambda url, *a, **k: {"data": []})
+    def fake_text(url, *a, **k):
+        return HARMONY_HTML if "harmony" in url else MORA_SEARCH_HTML
+    patch_seam(monkeypatch, "fetch_text", fake_text)
+    found = app.discover_platform_links("CUTIE STREET", "CUTIE LAND", "885288824650", {"Apple Music"}, [])
+    urls = [item["url"] for item in found]
+    assert "https://tidal.com/album/573151998" in urls
+    assert "https://www.qobuz.com/us-en/album/cutie-land-cutie-street/abc123" in urls
+
+
+def test_discover_platform_links_skips_tidal_qobuz_when_known(monkeypatch):
+    patch_seam(monkeypatch, "fetch_json", lambda url, *a, **k: {"data": []})
+    patch_seam(monkeypatch, "fetch_text", lambda url, *a, **k: MORA_SEARCH_HTML)
+    found = app.discover_platform_links("CUTIE STREET", "CUTIE LAND", "885288824650", {"TIDAL", "Qobuz"}, [])
+    assert not [item for item in found if "tidal.com" in item["url"] or "qobuz.com" in item["url"]]
