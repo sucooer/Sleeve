@@ -223,10 +223,6 @@ def build_external_links(source_urls: list[str], mb_data: dict[str, Any], spotif
             return
         key = normalize_mb_url(url).casefold() or url.casefold()
         if key in seen:
-            if relationship and source == "MusicBrainz":
-                for item in links:
-                    if (normalize_mb_url(item["url"]).casefold() or item["url"].casefold()) == key and not item.get("relationship"):
-                        item["relationship"] = relationship
             return
         seen.add(key)
         site, guessed = site_info(url)
@@ -237,8 +233,7 @@ def build_external_links(source_urls: list[str], mb_data: dict[str, Any], spotif
             "source": source,
         })
 
-    for relation in mb_data.get("external_urls") or []:
-        add(relation.get("url", ""), "MusicBrainz", first(relation.get("type")))
+    # MB 已有条目的外部链接只作匹配参考，严禁回填到报告 / 一键填报种子。
     for url in source_urls:
         add(url, "输入链接")
     if first(spotify_data.get("url")):
@@ -482,16 +477,76 @@ def likely_compilation(title: str, source_data: list[dict[str, Any]]) -> tuple[b
     if re.search(terms, title, re.I):
         return True, "标题包含合辑/精选语义，建议人工确认。"
     if any(str(item.get("secondary_types") or "").lower().find("compilation") >= 0 for item in source_data):
-        return True, "MusicBrainz 来源标记为 Compilation。"
+        return True, "链接来源标记为 Compilation。"
     return False, "未能从公开来源确认 Compilation，请根据发行页面和官方署名人工判断。"
 
 
 
 
-def merge_tracks(itunes_tracks: list[dict[str, Any]], mb_tracks_data: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    if mb_tracks_data:
-        return mb_tracks_data
-    return itunes_tracks
+_NATIVE_SCRIPT_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]")
+
+
+def _has_native_script(value: Any) -> bool:
+    """标题是否含假名 / 汉字 / 谚文等原生文字，而非纯拉丁字母转写。"""
+    return bool(_NATIVE_SCRIPT_RE.search(first(value)))
+
+
+def _native_track_count(tracks: list[dict[str, Any]]) -> int:
+    return sum(1 for track in tracks or [] if _has_native_script(track.get("title")))
+
+
+def choose_primary_tracks(
+    candidates: list[list[dict[str, Any]]], prefer_native: bool = False
+) -> list[dict[str, Any]]:
+    """从多源曲目表中选主表。
+
+    日区链接时，Apple 页面偶尔会按访问者 locale 返回罗马音，而 iTunes JP
+    storefront 仍是日文原名；此时在完整度相近的候选里优先原生文字更多的表，
+    避免 Deezer / Spotify 的英文或罗马音标题抢占。完整度明显不足的表不参与，
+    以免只为一两首日文标题丢掉整张曲目表。
+    """
+    nonempty = [tracks for tracks in candidates if tracks]
+    if not nonempty:
+        return []
+    if not prefer_native:
+        return nonempty[0]
+    max_count = max(len(tracks) for tracks in nonempty)
+    eligible = [
+        (index, tracks)
+        for index, tracks in enumerate(nonempty)
+        if len(tracks) >= max(1, (max_count * 4 + 4) // 5)
+    ]
+    return max(eligible, key=lambda item: (_native_track_count(item[1]), -item[0]))[1]
+
+
+def choose_release_text(
+    mb_value: Any,
+    native_candidates: list[Any],
+    fallback_values: list[Any],
+    prefer_native: bool = False,
+) -> str:
+    """选发行 / 艺人标题：只用链接查询数据，MB 值严禁回填。
+
+    mb_value 参数仅为兼容旧调用保留，永不采用。日区链接时在链接来源中
+    优先原生文字标题，避免平台罗马音版本抢占日文原名。
+    """
+    del mb_value
+    if prefer_native:
+        native = next((first(value) for value in native_candidates if _has_native_script(value)), "")
+        if native:
+            return native
+    return next((first(value) for value in fallback_values if first(value)), "")
+
+
+def merge_tracks(primary_tracks: list[dict[str, Any]], mb_tracks_data: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """返回链接查询曲目表；MB 曲目严禁合并 / 覆盖 / 补缺。
+
+    mb_tracks_data 参数仅为兼容旧调用保留，永不采用：标题、艺人、时长、
+    ISRC、Recording MBID 等都不得从 MB 回填。MB 匹配信息在报告中单独
+    作为已有条目提示展示。
+    """
+    del mb_tracks_data
+    return [dict(track) for track in primary_tracks or []]
 
 
 
@@ -564,7 +619,7 @@ def comparable_sources(apple_data: dict[str, Any], mb_data: dict[str, Any], page
     if apple_data:
         records.append({"name": "Apple/iTunes", **apple_data})
     if mb_data:
-        records.append({"name": "MusicBrainz", **mb_data})
+        records.append({"name": "MusicBrainz（仅参考）", **mb_data})
     for page in page_summaries:
         if page.get("status") == "ok":
             records.append({"name": page.get("source") or "输入页面", **page})
@@ -596,7 +651,7 @@ def comparable_sources(apple_data: dict[str, Any], mb_data: dict[str, Any], page
             note = "来源一致"
         else:
             status = "conflict"
-            note = "来源存在差异，需要人工核对"
+            note = "来源存在差异；MusicBrainz 仅供参考，不回填报告或填报种子"
         comparison.append({"field": label, "key": key, "status": status, "values": values, "note": note})
     return comparison
 
@@ -1208,6 +1263,26 @@ def song_report_markdown(song: dict[str, Any], recording: dict[str, Any], work_r
 
 
 
+_OFFICIAL_SOURCE_DOMAINS = {
+    "music.apple.com": "Apple Music", "itunes.apple.com": "Apple Music",
+    "open.spotify.com": "Spotify", "deezer.com": "Deezer",
+    "mora.jp": "mora", "ototoy.jp": "OTOTOY", "recochoku.jp": "レコチョク",
+    "music.line.me": "LINE MUSIC", "music.amazon.co.jp": "Amazon Music",
+    "music.amazon.com": "Amazon Music", "music.youtube.com": "YouTube Music",
+    "tidal.com": "TIDAL", "qobuz.com": "Qobuz", "bandcamp.com": "Bandcamp",
+}
+
+def derive_status(source_urls):
+    """Status 从输入链接来源推导：官方商店/流媒体平台 -> Official 并标注依据；
+    无法判断 -> 留空待用户选。绝不取 MusicBrainz 的状态。"""
+    for url in source_urls or []:
+        host = (urlparse(url).hostname or "").lower()
+        for domain, name in _OFFICIAL_SOURCE_DOMAINS.items():
+            if host == domain or host.endswith("." + domain):
+                return "Official", f"输入链接为官方平台 {name}，推导为 Official"
+    return "", "输入链接来源无法判断发行状态，请人工选择"
+
+
 def build_report(album_name: str, input_url: str = "", input_urls: Any = None, manual_catalog: str = "", artist_name: str = "") -> dict[str, Any]:
     # 清零后统计的是「这一次查询」的命中数，否则长跑的服务会把历史累计算进来，
     # 报告里那句「本次有 N 个命中缓存」就成了假数据
@@ -1455,31 +1530,11 @@ def build_report(album_name: str, input_url: str = "", input_urls: Any = None, m
         except FetchError as exc:
             source_warnings.append({"source": "Spotify", "warning": f"UPC / 厂牌补充查询失败：{exc}"})
 
-    # 用 MusicBrainz 记录的外部链接倒查商店页，补齐品番等本地字段
-    store_pattern = r"ototoy\.jp|mora\.jp|bandcamp\.com|qobuz\.com|deezer\.com|amazon\."
-    known_urls = {normalize_mb_url(url) for url in source_urls}
-    store_urls = []
-    for relation in mb_data.get("external_urls") or []:
-        url = relation.get("url", "")
-        if url and re.search(store_pattern, url, re.I) and normalize_mb_url(url) not in known_urls:
-            store_urls.append(url)
-    for url in store_urls[:3]:
-        if not deezer_data and "deezer.com" in urlparse(url).netloc.lower():
-            try:
-                deezer_data = deezer_album(extract_deezer_id(url))
-            except FetchError as exc:
-                source_warnings.append({"source": "Deezer", "warning": f"MusicBrainz 记录的 Deezer 链接读取失败：{exc}"})
-            if deezer_data:
-                deezer_reverse = "MusicBrainz 记录的 Deezer 链接"
-                continue
-        summary = source_page_summary(url)
-        if summary:
-            page_summaries.append(summary)
-            known_urls.add(normalize_mb_url(url))
+    store_urls: list[str] = []
 
     # 只有 Apple / Spotify 链接时用条码反查 Deezer，把 ISRC、imprint 和发行类型补齐
     if not deezer_data and not deezer_id:
-        barcode_hint = clean_value(spotify_data.get("upc")) or clean_value(mb_data.get("barcode"))
+        barcode_hint = clean_value(spotify_data.get("upc"))
         if barcode_hint:
             if not barcode_is_plausible(barcode_hint):
                 source_warnings.append({"source": "Barcode", "warning": f"条码 {barcode_hint} 不是有效的商品条码（疑似占位值），已跳过 Deezer 反查以免引入无关专辑"})
@@ -1529,9 +1584,29 @@ def build_report(album_name: str, input_url: str = "", input_urls: Any = None, m
     ok_pages = [item for item in page_summaries if item.get("status") == "ok"]
     page_label = next((clean_value(item.get("label")) for item in ok_pages if clean_value(item.get("label"))), "")
     page_catalog = next((clean_value(item.get("catalog_number")) for item in ok_pages if clean_value(item.get("catalog_number"))), "")
-    title = first(mb_data.get("title")) or first(page_hint.get("title")) or first(apple_data.get("title")) or first(spotify_data.get("title")) or first(deezer_data.get("title")) or album_name
-    artist = first(mb_data.get("artist")) or first(page_hint.get("artist")) or first(apple_data.get("artist")) or first(spotify_data.get("artist")) or first(deezer_data.get("artist"))
-    tracks = merge_tracks(page_hint.get("tracks") or apple_data.get("tracks") or deezer_data.get("tracks") or spotify_data.get("tracks") or [], mb_data.get("tracks") or [])
+    prefer_native_titles = apple_url_country == "jp" or apple_country == "jp"
+    title = choose_release_text(
+        "",  # MB 标题严禁回填
+        [page_hint.get("title"), apple_data.get("title")],
+        [page_hint.get("title"), apple_data.get("title"), spotify_data.get("title"), deezer_data.get("title"), album_name],
+        prefer_native=prefer_native_titles,
+    )
+    artist = choose_release_text(
+        "",  # MB 艺人严禁回填
+        [page_hint.get("artist"), apple_data.get("artist")],
+        [page_hint.get("artist"), apple_data.get("artist"), spotify_data.get("artist"), deezer_data.get("artist")],
+        prefer_native=prefer_native_titles,
+    )
+    primary_tracks = choose_primary_tracks(
+        [
+            page_hint.get("tracks") or [],
+            apple_data.get("tracks") or [],
+            deezer_data.get("tracks") or [],
+            spotify_data.get("tracks") or [],
+        ],
+        prefer_native=prefer_native_titles,
+    )
+    tracks = merge_tracks(primary_tracks, [])  # MB 曲目严禁合并
     isrc_donors = [deezer_data.get("tracks") or [], spotify_data.get("tracks") or [], apple_data.get("tracks") or [], page_hint.get("tracks") or []]
     tracks = fill_missing_isrc(tracks, isrc_donors)
     # 补 ISRC 是按「碟-轨号」对位的：对不上就留空，这是有意的（宁缺勿错），
@@ -1556,21 +1631,21 @@ def build_report(album_name: str, input_url: str = "", input_urls: Any = None, m
     work_relations = build_work_relations(tracks, apple_credits)
     # Lyrics URL relationship 候选：MB 只允许白名单站点，给出各站搜索页直达链接
     lyrics_candidates = lyrics_candidates_for_tracks(tracks)
-    date = first(mb_data.get("date")) or first(page_hint.get("date")) or first(spotify_data.get("date")) or first(apple_data.get("date")) or first(deezer_data.get("date"))
-    language, script = language_script(title, tracks, apple_url_country)
-    is_compilation, compilation_note = likely_compilation(title, [apple_data, mb_data, deezer_data])
+    date = first(page_hint.get("date")) or first(spotify_data.get("date")) or first(apple_data.get("date")) or first(deezer_data.get("date"))
+    language, script = language_script(title, tracks, apple_country or apple_url_country)
+    is_compilation, compilation_note = likely_compilation(title, [apple_data, deezer_data, spotify_data])
     digital = bool(re.search(r"music\.apple\.com|ototoy|mora|bandcamp|spotify|qobuz|tidal|deezer", " ".join(source_urls), re.I)) or bool(apple_data)
-    country = "Worldwide" if digital else first(mb_data.get("country"))
+    country = "Worldwide" if digital else first(page_hint.get("country"))
     artwork_candidates = [item for item in [first(apple_data.get("artwork_url")), first(page_hint.get("image"))] if item]
     artwork_barcode = next((barcode_from_artwork(item) for item in artwork_candidates if barcode_from_artwork(item)), "")
     spotify_upc = clean_value(spotify_data.get("upc"))
     deezer_upc = clean_value(deezer_data.get("upc"))
-    barcode = first(mb_data.get("barcode")) or deezer_upc or spotify_upc or artwork_barcode
-    if not first(mb_data.get("barcode")) and deezer_upc:
+    barcode = deezer_upc or spotify_upc or artwork_barcode
+    if deezer_upc:
         source_warnings.append({"source": "Barcode", "warning": f"条码 {deezer_upc} 来自 Deezer 的 UPC，提交前请与发行页面核对"})
-    elif not first(mb_data.get("barcode")) and spotify_upc:
+    elif spotify_upc:
         source_warnings.append({"source": "Barcode", "warning": f"条码 {spotify_upc} 来自 Spotify 的 UPC，提交前请与发行页面核对"})
-    elif not first(mb_data.get("barcode")) and artwork_barcode:
+    elif artwork_barcode:
         source_warnings.append({"source": "Barcode", "warning": f"条码 {artwork_barcode} 取自 Apple 封面文件名（EAN 校验位合法），提交前请与发行页面核对"})
     url_catalogs = [{"source": urlparse(url).netloc, "url": url, "value": catalog_from_url(url)} for url in [*source_urls, *store_urls]]
     url_catalogs = [item for item in url_catalogs if item["value"]]
@@ -1582,28 +1657,23 @@ def build_report(album_name: str, input_url: str = "", input_urls: Any = None, m
         catalog_number, catalog_origin = manual_catalog, "manual"
     elif page_catalog:
         catalog_number, catalog_origin = page_catalog, "page"
-    elif mb_catalog:
-        catalog_number, catalog_origin = mb_catalog, "mb"
     elif url_catalogs:
         catalog_number, catalog_origin = url_catalogs[0]["value"], "url"
 
     if not catalog_number:
-        if mb_data:
-            source_warnings.append({"source": "Catalog number", "warning": "MusicBrainz 已有该发行但没有品番，且它记录的外部链接里没有 OTOTOY/mora 等商店页；补充商店链接或手工填写即可"})
-        else:
-            source_warnings.append({"source": "Catalog number", "warning": "MusicBrainz 没有该发行，无法通过倒查拿到商店品番；可用下方辅助链接找到商店页后贴回来，或直接手工填写"})
+        source_warnings.append({"source": "Catalog number", "warning": "链接查询数据没有品番；MusicBrainz 已有数据不回填，可用下方辅助链接找到商店页后贴回来，或直接手工填写"})
     elif catalog_origin == "url":
         source_warnings.append({"source": "Catalog number", "warning": f"品番 {catalog_number} 来自链接地址推断，请与发行页面核对"})
     elif catalog_origin == "manual":
         source_warnings.append({"source": "Catalog number", "warning": f"品番 {catalog_number} 为手工填写，请确认与发行页一致"})
     if page_catalog and mb_catalog and page_catalog.casefold() != mb_catalog.casefold():
-        source_warnings.append({"source": "Catalog number", "warning": f"发行页面品番 {page_catalog} 与 MusicBrainz 的 {mb_catalog} 不一致，请人工确认"})
+        source_warnings.append({"source": "Catalog number", "warning": f"发行页面品番 {page_catalog} 与 MusicBrainz 已有记录的 {mb_catalog} 不一致（MB 仅供参考，报告采用链接数据）"})
     apple_copyright = first(apple_data.get("label"))
     derived_imprint = imprint_from_copyright(apple_copyright)
     spotify_label = clean_value(spotify_data.get("label"))
     deezer_label = clean_value(deezer_data.get("label"))
-    label = first(mb_data.get("label")) or page_label or deezer_label or spotify_label or derived_imprint or apple_copyright
-    if not first(mb_data.get("label")) and not page_label:
+    label = page_label or deezer_label or spotify_label or derived_imprint or apple_copyright
+    if not page_label:
         parts = []
         if deezer_label:
             parts.append(f"Label 取自 Deezer 的 label 字段「{deezer_label}」")
@@ -1695,47 +1765,30 @@ def build_report(album_name: str, input_url: str = "", input_urls: Any = None, m
             barcode_hint = f"（MB 记录条码：{barcodes_info}）" if barcodes_info else ""
             source_warnings.append({"source": "Duplicate", "warning": f"MusicBrainz 里已存在此作品的关联发行{barcode_hint}：{dup_urls}。先确认是不是同一张；若是同一张，请在该发行上补充链接与元数据，避免重复创建。"})
 
-    # 发行事件：优先用 MusicBrainz 已有的，其次用 Deezer 抽样，最后回退到数字发行的默认值
-    mb_events = mb_data.get("release_events") or []
-    if mb_events:
-        real_events = [event for event in mb_events if first(event.get("code")) != "XW"]
-        release_events: dict[str, Any] = {
-            "mode": "countries" if real_events else "worldwide",
-            "date": first((real_events or mb_events)[0].get("date")) or date,
-            "countries": real_events or [{"code": "XW", "name": "[Worldwide]", "date": first(mb_events[0].get("date")) or date}],
-            "source": "MusicBrainz",
-            "note": "直接来自 MusicBrainz 已有的 Release events。",
+    # 发行事件只用链接查询数据；MB 已有 Release events 严禁回填。
+    sampled, sampled_count = deezer_available_countries(deezer_data.get("tracks") or []) if deezer_data else ([], 0)
+    if sampled:
+        release_events = {
+            "mode": "countries",
+            "date": date,
+            "countries": [{"code": code, "name": "", "date": date} for code in sampled],
+            "source": f"Deezer 抽样 {sampled_count}/{len(deezer_data.get('tracks') or [])} 轨",
+            "note": "Deezer 只在单曲接口给可用地区，这里的国家是抽样并集，提交前请与发行页核对。",
+        }
+        source_warnings.append({"source": "Release events", "warning": f"发行地区来自 Deezer 单曲接口的抽样（{sampled_count} 轨），逐轨可用地区不完全一致时要以发行页为准"})
+    elif digital:
+        release_events = {
+            "mode": "worldwide",
+            "date": date,
+            "countries": [{"code": "XW", "name": "[Worldwide]", "date": date}],
+            "source": "推断：数字发行",
+            "note": "没查到逐国可用性；数字发行通常填 [Worldwide]，多国差异需人工确认。",
         }
     else:
-        sampled, sampled_count = deezer_available_countries(deezer_data.get("tracks") or []) if deezer_data else ([], 0)
-        if sampled:
-            release_events = {
-                "mode": "countries",
-                "date": date,
-                "countries": [{"code": code, "name": "", "date": date} for code in sampled],
-                "source": f"Deezer 抽样 {sampled_count}/{len(deezer_data.get('tracks') or [])} 轨",
-                "note": "Deezer 只在单曲接口给可用地区，这里的国家是抽样并集，提交前请与发行页核对。",
-            }
-            source_warnings.append({"source": "Release events", "warning": f"发行地区来自 Deezer 单曲接口的抽样（{sampled_count} 轨），逐轨可用地区不完全一致时要以发行页为准"})
-        elif digital:
-            release_events = {
-                "mode": "worldwide",
-                "date": date,
-                "countries": [{"code": "XW", "name": "[Worldwide]", "date": date}],
-                "source": "推断：数字发行",
-                "note": "没查到逐国可用性；数字发行通常填 [Worldwide]，多国差异需人工确认。",
-            }
-        else:
-            release_events = {"mode": "unknown", "date": date, "countries": [], "source": "", "note": "没有查到发行事件，请人工补齐。"}
+        release_events = {"mode": "unknown", "date": date, "countries": [], "source": "", "note": "没有查到发行事件，请人工补齐。"}
 
-    # 艺人解析：MusicBrainz 已经给了 MBID 的直接用，剩下的最多查 3 个名字
+    # 艺人解析只给 MB 候选提示；已有 MB 发行的艺人 MBID 严禁回填报告字段。
     known_artist_mbids: dict[str, str] = {}
-    if artist and first(mb_data.get("artist_mbid")):
-        known_artist_mbids[artist] = first(mb_data.get("artist_mbid"))
-    for track in tracks:
-        name, mbid = first(track.get("artist")), first(track.get("artist_mbid"))
-        if name and mbid:
-            known_artist_mbids.setdefault(name, mbid)
     artist_credits: list[dict[str, Any]] = [
         {"name": name, "mbid": mbid, "scope": "release" if name == artist else "track", "track": "", "source": "MusicBrainz", "candidates": []}
         for name, mbid in known_artist_mbids.items()
@@ -1793,15 +1846,6 @@ def build_report(album_name: str, input_url: str = "", input_urls: Any = None, m
     }
 
     catalog_candidates = []
-    if duplicates:
-        for dup in duplicates:
-            dup_bc = dup.get("barcode")
-            if dup_bc and dup_bc not in {item["value"] for item in catalog_candidates}:
-                catalog_candidates.append({
-                    "value": dup_bc,
-                    "source": f"MusicBrainz 已有发行 ({dup.get('release_mbid', '')[:8]})",
-                    "note": f"MusicBrainz 已有对应发行记录了条码 {dup_bc}，确认同版后可一键填入条码",
-                })
     if not catalog_number:
         for value, name in ((deezer_upc, "Deezer UPC"), (spotify_upc, "Spotify UPC")):
             if not value or value in {item["value"] for item in catalog_candidates}:
@@ -1817,7 +1861,7 @@ def build_report(album_name: str, input_url: str = "", input_urls: Any = None, m
         missing_fields.append({"field": "Barcode", "hint": "查不到就勾选「无条码」，不要编造"})
     if not first(mb_data.get("release_mbid")):
         missing_fields.append({"field": "Release MBID", "hint": "MusicBrainz 里还没有这张发行，需要先人工建 Release"})
-    if not page_label and not first(mb_data.get("label")) and not derived_imprint and not spotify_label:
+    if not page_label and not derived_imprint and not spotify_label:
         missing_fields.append({"field": "Label / imprint", "hint": "平台只给了版权方，厂牌（imprint）需要人工确认"})
     if work_relations["items"]:
         if work_relations["failed"] or work_relations["limited"]:
@@ -1840,11 +1884,12 @@ def build_report(album_name: str, input_url: str = "", input_urls: Any = None, m
         work_edit_note += "\n\n" + work_relations["markdown"]
     # 只要任意一个主要来源（Apple / Deezer / Spotify / MB）成功抓取到了数据，就不应判定 page_hint 缺失
     if not page_hint:
-        for candidate_src in (apple_data, deezer_data, spotify_data, mb_data):
+        for candidate_src in (apple_data, deezer_data, spotify_data):
             if candidate_src and (candidate_src.get("title") or candidate_src.get("artist") or candidate_src.get("tracks")):
                 page_hint = candidate_src
                 break
 
+    status_value, status_source = derive_status(source_urls)
     report = {
         "input": {"album_name": album_name, "url": primary_url, "urls": source_urls, "apple_id": apple_id, "deezer_id": deezer_id, "musicbrainz_release_id": release_id, "musicbrainz_release_group_id": release_group_id},
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -1860,11 +1905,12 @@ def build_report(album_name: str, input_url: str = "", input_urls: Any = None, m
         "release": {
             "title": title,
             "artist": artist,
-            "artist_mbid": first(mb_data.get("artist_mbid")),
+            "artist_mbid": "",
             "release_group": title,
-            "primary_type": first(mb_data.get("primary_type")) or first(deezer_data.get("primary_type")) or "Album",
-            "secondary_types": mb_data.get("secondary_types") or (["Compilation"] if is_compilation else []),
-            "status": first(mb_data.get("status")) or "Official",
+            "primary_type": first(deezer_data.get("primary_type")) or first(page_hint.get("primary_type")) or "Album",
+            "secondary_types": ["Compilation"] if is_compilation else [],
+            "status": status_value,
+            "status_source": status_source,
             "language": language,
             "script": script,
             "date": date,
@@ -1872,9 +1918,9 @@ def build_report(album_name: str, input_url: str = "", input_urls: Any = None, m
             "label": label,
             "catalog_number": catalog_number,
             "barcode": barcode,
-            "barcode_status": ("已从 MusicBrainz 读取" if first(mb_data.get("barcode")) else "取自 Apple 封面文件名，需核对") if barcode else "未确认：不要编造，留空或勾选无条码",
+            "barcode_status": "取自链接查询数据，提交前请核对" if barcode else "未确认：不要编造，留空或勾选无条码",
             "packaging": "None" if digital else "",
-            "format": "Digital Media" if digital else first(mb_data.get("format")),
+            "format": "Digital Media" if digital else first(page_hint.get("format")),
             "cover_art_url": artwork_url,
             "cover_sources": cover_sources,
             "cover_upload_url": cover_upload_url,

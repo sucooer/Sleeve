@@ -337,7 +337,12 @@ function renderConflictResolver(report) {
         <span>${row.values.length} 来源</span>
       </div>
       <div class="conflict-options-row">
-        ${row.values.map((v) => `
+        ${row.values.map((v) => String(v.source || "").startsWith("MusicBrainz") ? `
+          <span class="conflict-opt-btn" title="MusicBrainz 仅供参考，不回填报告或填报种子">
+            <span>${escapeHtml(v.value)}</span>
+            <span class="conflict-opt-source">${escapeHtml(v.source)} · 不可采纳</span>
+          </span>
+        ` : `
           <button type="button" class="conflict-opt-btn" data-field="${escapeHtml(row.field)}" data-val="${escapeHtml(v.value)}" data-source="${escapeHtml(v.source)}" title="采纳此项作为当前建库值">
             <span>${escapeHtml(v.value)}</span>
             <span class="conflict-opt-source">${escapeHtml(v.source)}</span>
@@ -349,6 +354,68 @@ function renderConflictResolver(report) {
 }
 
 // ---------- MusicBrainz POST Seeder 一键填报 ----------
+// MB seeding 只认代码不认全称：language=ISO 639-3、script=ISO 15924、
+// events.x.country=ISO 3166（全球 XW）。报告里存的是展示用全称
+// （English/Latin/Worldwide），直接传会被 MB 判 Invalid 并丢弃。
+const MB_LANGUAGE_CODES = {
+  english: "eng", japanese: "jpn", korean: "kor", chinese: "zho",
+  cantonese: "yue", french: "fra", german: "deu", spanish: "spa",
+  portuguese: "por", italian: "ita", russian: "rus", arabic: "ara",
+  hindi: "hin", thai: "tha", vietnamese: "vie", indonesian: "ind",
+  malay: "msa", dutch: "nld", swedish: "swe", norwegian: "nor",
+  danish: "dan", finnish: "fin", polish: "pol", turkish: "tur",
+  ukrainian: "ukr", czech: "ces", hungarian: "hun", greek: "ell",
+  hebrew: "heb", persian: "fas", urdu: "urd", bengali: "ben",
+  tamil: "tam", telugu: "tel", filipino: "fil", tagalog: "tgl",
+  "multiple languages": "mul", "no linguistic content": "zxx",
+  en: "eng", ja: "jpn", ko: "kor", zh: "zho", fr: "fra", de: "deu",
+  es: "spa", pt: "por", it: "ita", ru: "rus", ar: "ara", hi: "hin",
+  th: "tha", vi: "vie", id: "ind", ms: "msa", nl: "nld", sv: "swe",
+};
+const MB_SCRIPT_CODES = {
+  latin: "Latn", japanese: "Jpan", han: "Hani",
+  "han (simplified)": "Hans", "han (traditional)": "Hant",
+  simplified: "Hans", traditional: "Hant", hangul: "Hang",
+  cyrillic: "Cyrl", arabic: "Arab", hebrew: "Hebr", greek: "Grek",
+  thai: "Thai", devanagari: "Deva", bengali: "Beng", tamil: "Taml",
+  telugu: "Telu", malayalam: "Mlym", kannada: "Knda", gujarati: "Gujr",
+  gurmukhi: "Guru", hiragana: "Hira", katakana: "Kana",
+  armenian: "Armn", georgian: "Geor", ethiopic: "Ethi", lao: "Laoo",
+  khmer: "Khmr", myanmar: "Mymr", mongolian: "Mong", tibetan: "Tibt",
+  sinhala: "Sinh", oriya: "Orya",
+};
+const MB_COUNTRY_CODES = {
+  worldwide: "XW", "[worldwide]": "XW", global: "XW",
+  japan: "JP", china: "CN", taiwan: "TW", "hong kong": "HK",
+  "south korea": "KR", korea: "KR", "north korea": "KP",
+  "united states": "US", usa: "US", "united kingdom": "GB", uk: "GB",
+  france: "FR", germany: "DE", spain: "ES", italy: "IT",
+  canada: "CA", australia: "AU", brazil: "BR", mexico: "MX",
+  india: "IN", indonesia: "ID", thailand: "TH", vietnam: "VN",
+  philippines: "PH", malaysia: "MY", singapore: "SG", russia: "RU",
+  netherlands: "NL", sweden: "SE", norway: "NO", denmark: "DK",
+  finland: "FI", poland: "PL", turkey: "TR", ukraine: "UA",
+  jpn: "JP", chn: "CN", twn: "TW", hkg: "HK", kor: "KR", prk: "KP",
+  gbr: "GB", fra: "FR", deu: "DE", esp: "ES", ita: "IT", can: "CA",
+  aus: "AU", bra: "BR", mex: "MX", ind: "IN", idn: "ID", tha: "TH",
+  vnm: "VN", phl: "PH", mys: "MY", sgp: "SG", rus: "RU", nld: "NL",
+  swe: "SE", nor: "NO", dnk: "DK", fin: "FI", pol: "PL", tur: "TR",
+  ukr: "UA",
+};
+function mbSeedCode(value, table, pattern, normalize) {
+  const raw = String(value || "").trim();
+  if (!raw) return "";
+  const mapped = table[raw.toLowerCase()];
+  if (mapped) return mapped;
+  // 已经是代码形态的原样（规范大小写后）传；查不到映射的全称宁可省略，
+  // 也不要传无效值让 MB 整页报错。
+  return pattern.test(raw) ? normalize(raw) : "";
+}
+const mbLanguageCode = (v) => mbSeedCode(v, MB_LANGUAGE_CODES, /^[a-z]{3}$/i, (x) => x.toLowerCase());
+const mbScriptCode = (v) => mbSeedCode(v, MB_SCRIPT_CODES, /^[a-z]{4}$/i,
+  (x) => x[0].toUpperCase() + x.slice(1).toLowerCase());
+const mbCountryCode = (v) => mbSeedCode(v, MB_COUNTRY_CODES, /^[a-z]{2}$/i, (x) => x.toUpperCase());
+
 function seedToMusicBrainz(report) {
   if (!report || !report.release) {
     showToast("请先查询并生成资料后再一键填报", "error");
@@ -375,17 +442,17 @@ function seedToMusicBrainz(report) {
   if (r.primary_type) addField("type", r.primary_type);
   if (r.status) addField("status", r.status);
   if (r.packaging) addField("packaging", r.packaging);
-  if (r.language) addField("language", r.language);
-  if (r.script) addField("script", r.script);
+  addField("language", mbLanguageCode(r.language));
+  addField("script", mbScriptCode(r.script));
   if (r.barcode) addField("barcode", r.barcode);
-  if (r.country) addField("country", r.country);
-  if (r.musicbrainz_release_group_mbid) addField("release_group", r.musicbrainz_release_group_mbid);
+  addField("events.0.country", mbCountryCode(r.country));
+  // 种子只用链接查询数据：MB 已有发行组 MBID 只作匹配提示，严禁回填种子。
 
   if (r.date) {
     const parts = r.date.split("-");
-    if (parts[0]) addField("date.year", parts[0]);
-    if (parts[1]) addField("date.month", parts[1]);
-    if (parts[2]) addField("date.day", parts[2]);
+    if (parts[0]) addField("events.0.date.year", parts[0]);
+    if (parts[1]) addField("events.0.date.month", parts[1]);
+    if (parts[2]) addField("events.0.date.day", parts[2]);
   }
 
   if (r.label) addField("labels.0.name", r.label);
@@ -401,7 +468,7 @@ function seedToMusicBrainz(report) {
     }
   });
 
-  const urls = report.external_links || [];
+  const urls = (report.external_links || []).filter((item) => !String(item.source || "").startsWith("MusicBrainz"));
   urls.forEach((item, idx) => {
     addField(`urls.${idx}.url`, item.url);
   });
@@ -679,7 +746,7 @@ function renderReport(report) {
   const fields = [
     ["Title", report.release.title], ["Artist", report.release.artist], ["Release group", report.release.release_group],
     ["Primary type", report.release.primary_type], ["Secondary types", (report.release.secondary_types || []).join(", ")],
-    ["Status", report.release.status], ["Language", report.release.language], ["Script", report.release.script],
+    ["Status", report.release.status ? `${report.release.status}（${report.release.status_source || ""}）` : `未推导（${report.release.status_source || "请人工选择"}）`], ["Language", report.release.language], ["Script", report.release.script],
     ["Date", report.release.date], ["Country", report.release.country], ["Label / imprint", report.release.label],
     ["Catalog number", report.release.catalog_number], ["Barcode", report.release.barcode || report.release.barcode_status],
     ["Packaging", report.release.packaging], ["Format", report.release.format], ["Release MBID", report.release.musicbrainz_release_mbid]

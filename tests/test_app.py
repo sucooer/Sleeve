@@ -1692,6 +1692,75 @@ def test_album_link_skips_credits_when_i_belongs_to_another_album(monkeypatch):
     assert "不一致" in warnings and "6814997402" in warnings, warnings
 
 
+def test_build_report_never_backfills_mb_data(monkeypatch):
+    """MB 已有数据严禁合并/覆盖链接查询数据，只作已有条目提示。"""
+    _album_nets(monkeypatch)
+    mb_id = "11111111-1111-4111-8111-111111111111"
+    rg_id = "22222222-2222-4222-8222-222222222222"
+
+    def fake_mb(path, params):
+        if path == "release" and "query" in params:
+            return {"releases": [{
+                "id": mb_id, "title": "The Life of a Showgirl: The Encore",
+                "artist-credit-phrase": "Taylor Swift",
+            }]}
+        if path == f"release/{mb_id}":
+            return {
+                "id": mb_id, "title": "MB Only Title", "status": "Pseudo-Release",
+                "date": "1999-01-01", "country": "JP", "barcode": "4900000000000",
+                "artist-credit": [{"name": "MB Only Artist",
+                                   "artist": {"id": "33333333-3333-4333-8333-333333333333", "name": "MB Only Artist"}}],
+                "label-info": [{"catalog-number": "MB-CAT", "label": {"name": "MB Only Label"}}],
+                "release-group": {"id": rg_id, "primary-type": "Single", "secondary-types": ["Compilation"]},
+                "release-events": [{"date": "1999-01-01", "area": {"iso-3166-1-codes": ["JP"], "name": "Japan"}}],
+                "media": [{"format": "CD", "tracks": [{
+                    "number": "1", "title": "MB Only Track", "length": 999000,
+                    "recording": {"id": "44444444-4444-4444-8444-444444444444",
+                                  "title": "MB Only Track", "isrcs": ["MBISRC00001"]},
+                }]}],
+                "relations": [{"type": "purchase for download",
+                               "url": {"resource": "https://ototoy.jp/_/default/p/999999"}}],
+            }
+        return {}
+
+    patch_seam(monkeypatch, "mb_request", fake_mb)
+    report = app.build_report("", _album_url())
+    release = report["release"]
+    # 链接数据为准，MB 字段一律不回填
+    assert release["title"] == "The Life of a Showgirl: The Encore"
+    assert release["artist"] == "Taylor Swift"
+    assert release["status"] == "Official"
+    assert release["date"] == "2026-09-25"
+    assert release["country"] == "Worldwide"
+    assert release["barcode"] != "4900000000000"
+    assert release["label"] != "MB Only Label"
+    assert release["catalog_number"] != "MB-CAT"
+    assert release["primary_type"] == "Album"
+    assert release["secondary_types"] == []
+    assert release["format"] == "Digital Media"
+    assert release["artist_mbid"] == ""
+    # MB 匹配只作提示保留
+    assert release["musicbrainz_release_mbid"] == mb_id
+    assert report["duplicates"] or report["sources"]
+    # 曲目只来自链接
+    assert [t["title"] for t in report["tracks"]] == ["The Fate of Ophelia"]
+    assert not report["tracks"][0].get("recording_mbid")
+    assert report["tracks"][0].get("isrc") != "MBISRC00001"
+    # 外部链接 / 发行事件 / 品番候选不含 MB 回填
+    assert all(not str(item.get("source", "")).startswith("MusicBrainz") for item in report["external_links"])
+    assert all("ototoy.jp/_/default/p/999999" not in item["url"] for item in report["external_links"])
+    assert report["release_events"]["source"] != "MusicBrainz"
+    assert all(item["value"] != "4900000000000" for item in report["catalog_candidates"])
+    # 冲突区 MB 标注仅参考
+    mb_values = [v for row in report["source_comparison"] for v in row["values"]
+                 if str(v["source"]).startswith("MusicBrainz")]
+    assert mb_values and all("仅参考" in v["source"] for v in mb_values)
+    # 一键填报种子不回填 MB 发行组 / MB 来源链接
+    app_js = (SRC / "app.js").read_text(encoding="utf-8")
+    assert 'addField("release_group"' not in app_js
+    assert 'startsWith("MusicBrainz")' in app_js
+
+
 def test_mb_release_group_candidates_with_extra_titles(monkeypatch):
     """当罗马字标题查询不到时，应支持通过 extra_titles 查到日文汉字等候选 RG。"""
     def fake_mb(path, params):
@@ -1743,3 +1812,35 @@ def test_mb_duplicate_releases_by_release_group(monkeypatch):
     assert dups[0]["release_mbid"] == "073cf863-a06e-47b0-814c-2fd88e05d40e"
     assert dups[0]["barcode"] == "4580815800430"
 
+
+
+def test_mb_seed_codes_map_display_names_to_iso_codes():
+    """一键填报种子参数：MB 只认代码，全称（English/Latin/Worldwide）必须先映射。
+
+    回归：曾把展示用全称原样 POST，MB 报 Invalid language/script/country
+    并丢弃三项。查不到映射的全称应省略（空串），不能传无效值。
+    """
+    js = (SRC / "app.js").read_text(encoding="utf-8")
+    start = js.index("const MB_LANGUAGE_CODES")
+    end = js.index("function seedToMusicBrainz")
+    probe = js[start:end] + """
+const cases = [
+  [mbLanguageCode("English"), "eng"], [mbLanguageCode("Japanese"), "jpn"],
+  [mbLanguageCode("Chinese"), "zho"], [mbLanguageCode("eng"), "eng"],
+  [mbLanguageCode("Klingon"), ""],
+  [mbScriptCode("Latin"), "Latn"], [mbScriptCode("Japanese"), "Jpan"],
+  [mbScriptCode("Han"), "Hani"], [mbScriptCode("latn"), "Latn"],
+  [mbScriptCode("Elvish"), ""],
+  [mbCountryCode("Worldwide"), "XW"], [mbCountryCode("[Worldwide]"), "XW"],
+  [mbCountryCode("Japan"), "JP"], [mbCountryCode("JPN"), "JP"],
+  [mbCountryCode("jp"), "JP"], [mbCountryCode("Atlantis"), ""],
+];
+for (const [got, want] of cases) {
+  if (got !== want) { console.error(`got ${got} want ${want}`); process.exit(1); }
+}
+"""
+    result = subprocess.run(["node", "-e", probe], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    # 种子字段名也要用规范形态 events.0.*
+    assert 'addField("events.0.country", mbCountryCode(r.country))' in js
+    assert 'addField("events.0.date.year"' in js

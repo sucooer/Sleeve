@@ -281,11 +281,47 @@ def test_barcode_is_plausible_rejects_placeholder():
     assert app.barcode_is_plausible("123456789012") is True
 
 
-def test_merge_tracks_fills_missing_isrc_only_on_aligned_slots():
-    left = [{"number": "1", "title": "T1", "isrc": ""}, {"number": "2", "title": "T2", "isrc": ""}]
-    right = [{"number": "1", "title": "T1", "isrc": "JP-1"}, {"number": "2", "title": "T2", "isrc": "JP-2"}]
-    merged = app.merge_tracks(left, right)
-    assert [t.get("isrc") for t in merged] == ["JP-1", "JP-2"]
+def test_merge_tracks_never_merges_mb_data():
+    """MB 曲目严禁合并：标题、ISRC、Recording MBID 都不得回填链接曲目。"""
+    primary = [
+        {"disc": "1", "number": "1", "title": "きゅーすとのうた", "artist": "CUTIE STREET",
+         "length": "3:00", "isrc": "", "source": "Apple/iTunes"},
+    ]
+    mb = [
+        {"disc": "1", "number": "1", "title": "Kyuusto no Uta", "artist": "MB Artist",
+         "length": "9:99", "isrc": "MB-ISRC", "recording_mbid": "rec-mb", "source": "MusicBrainz"},
+        {"disc": "1", "number": "2", "title": "MB Only Track", "source": "MusicBrainz"},
+    ]
+    merged = app.merge_tracks(primary, mb)
+    assert merged == primary
+    assert merged is not primary and merged[0] is not primary[0]
+
+
+def test_choose_primary_tracks_prefers_complete_japanese_table_for_jp_link():
+    romanized_page = [{"number": str(i), "title": f"Track {i}"} for i in range(1, 5)]
+    japanese_apple = [
+        {"number": "1", "title": "Overture"},
+        {"number": "2", "title": "きゅーすとのうた"},
+        {"number": "3", "title": "ひたむきシンデレラ!"},
+        {"number": "4", "title": "かわいいだけじゃだめですか?"},
+    ]
+    english_deezer = [{"number": str(i), "title": f"English {i}"} for i in range(1, 5)]
+    assert app.choose_primary_tracks(
+        [romanized_page, japanese_apple, english_deezer], prefer_native=True
+    ) is japanese_apple
+    # 不完整的日文表不能抢占完整主表
+    assert app.choose_primary_tracks(
+        [romanized_page, japanese_apple[:1]], prefer_native=True
+    ) is romanized_page
+
+
+def test_choose_release_text_never_uses_mb_value():
+    # 即使链接来源为空，也不得拿 MB 值回填
+    assert app.choose_release_text("MB Title", [], []) == ""
+    assert app.choose_release_text(
+        "Kyuusto no Uta", ["きゅーすとのうた"], ["Kyuusto no Uta"], prefer_native=True
+    ) == "きゅーすとのうた"
+    assert app.choose_release_text("MB Title", [], ["Link Title"]) == "Link Title"
 
 
 def test_comparable_sources_builds_field_comparison():
@@ -300,3 +336,15 @@ def test_comparable_sources_builds_field_comparison():
     date_row = next(row for row in comparison if row["key"] == "date")
     assert date_row["status"] == "missing"
     assert date_row["note"] == "公开来源未提供"
+
+
+def test_derive_status_from_input_source():
+    from report import derive_status
+    value, source = derive_status(["https://music.apple.com/jp/album/cutie-land/6827088470"])
+    assert value == "Official" and "Apple Music" in source
+    value, source = derive_status(["https://mora.jp/package/43000002/"])
+    assert value == "Official" and "mora" in source
+    value, source = derive_status(["https://example.com/album/1"])
+    assert value == "" and "人工选择" in source
+    value, _ = derive_status(["https://musicbrainz.org/release/abc"])
+    assert value == ""
